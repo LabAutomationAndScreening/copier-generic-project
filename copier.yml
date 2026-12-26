@@ -1,0 +1,183 @@
+# ============== WARNING ==============================================================================
+# File is managed by copier template: gh:LabAutomationAndScreening/copier-base-template.git
+# See .config/.copier-managed-files.json for details.
+#
+# You are welcome to make changes to this file in your repo if they are custom to your project,
+# but if the change should be shared with other projects, please backport it to the template repo.
+# =====================================================================================================
+# Questions specific to this template
+
+
+
+
+# Questions managed by upstream template
+repo_name:
+    type: str
+    help: What is the name of the repository?
+
+repo_org_name:
+    type: str
+    help: What's the organization or username that owns this repository (look in the URL)?
+
+description:
+    type: str
+    help: What is the description of this repository?
+
+install_claude_cli:
+    type: bool
+    help: Should the Claude CLI be installed in the devcontainer?
+    default: no
+
+is_open_source:
+    type: bool
+    help: Is this library open source?
+    default: no
+
+ssh_port_number:
+    type: int
+    help: What port should the devcontainer bind SSH to?
+    # 10000-29999 sits below every OS's ephemeral range (Linux 32768+, Windows/macOS 49152+). Windows Hyper-V/winnat reserves port blocks only inside its ephemeral range, re-picked each boot, so a fixed carve-out of the reserved blocks doesn't work
+    # Gaps skip common local dev services: 11211 memcached, 15672 RabbitMQ management UI, 27017-27019 MongoDB
+    default: "{{ ((range(10000, 11211) | list) + (range(11212, 15672) | list) + (range(15673, 27017) | list) + (range(27020, 30000) | list)) | random }}"
+
+pull_from_ecr:
+    type: bool
+    help: Will you need to pull images from a central AWS Elastic Container Registry?
+    default: no
+
+
+
+measure_python_subprocess_coverage:
+    type: bool
+    help: Should coverage also measure the Python processes the tests start (coverage's patch = subprocess)? Only worth it when tests run this repo's own code as a subprocess.
+    default: no
+
+python_version:
+    type: str
+    help: What version of Python is used for development?
+    default: "3.13.9"
+
+python_package_registry:
+    type: str
+    help: What registry should Python Packgaes be installed from?
+    choices:
+        - PyPI
+        - AWS CodeArtifact
+    default: PyPI
+
+
+
+aws_identity_center_id:
+    type: str
+    help: What's the ID of your Organization's AWS Identity center, e.g. d-9145c20053?
+    when: "{{ python_package_registry == 'AWS CodeArtifact' or install_aws_ssm_port_forwarding_plugin or pull_from_ecr }}"
+
+aws_org_home_region:
+    type: str
+    help: What is the home region of the AWS Organization (where all of the central infrastructure is deployed)?
+    default: us-east-1
+    when: "{{ python_package_registry == 'AWS CodeArtifact' or install_aws_ssm_port_forwarding_plugin or pull_from_ecr }}"
+
+aws_central_infrastructure_account_id:
+    type: str
+    help: What's the ID of your Organization's AWS Account containing Central Infrastructure (e.g. CodeArtifact)?
+    when: "{{ python_package_registry == 'AWS CodeArtifact' or pull_from_ecr }}"
+    default: "000000000000"
+
+core_infra_base_access_profile_name:
+    type: str
+    help: What's the AWS Identity Center Profile name for base access to the Central Infrastructure account (i.e. to read from CodeArtifact)?
+    when: "{{ python_package_registry == 'AWS CodeArtifact' or pull_from_ecr }}"
+    default: CoreInfraBaseAccess
+
+
+
+
+
+# Questions specific to this template
+
+
+
+# Questions managed by upstream template
+
+repo_names_for_codespaces_read_permissions:
+    type: str
+    help: Provide a comma-separated list of repository names only within this GitHub organization that you would like the codespace to have read access to (for example, private-template, not my-org/private-template)
+    default: ""
+
+
+_tasks:
+  - command: |
+        python3 '{{ _copier_conf.src_path }}/src/copier_tasks/remove_precommit_hooks.py' \
+            --hook-id-regex '^\s*-\s+id:\s+merge-claude-settings\s*$' \
+            --target-file .pre-commit-config.yaml
+    when: "{{ not install_claude_cli }}"
+  - command: |
+        python3 '{{ _copier_conf.src_path }}/src/copier_tasks/remove_precommit_hooks.py' \
+            --hook-id-regex '^\s*-\s+id:\s+(helmlint|helm-unittest)\s*$' \
+            --target-file .pre-commit-config.yaml
+  # the taskfile scripts are copier-base-template's own; only it tests them, so only it measures their coverage
+  - command: |
+        python3 '{{ _copier_conf.src_path }}/src/copier_tasks/remove_matching_lines.py' \
+            --line-regex '^\s+--cov=\.config/taskfiles/scripts\s*$' \
+            --target-file pytest.ini
+  # for the same reason, only copier-base-template type-checks them (project-includes) and resolves imports of them (search-path).
+  # --missing-file-ok because a child template may exclude .config/pyrefly.toml or move it
+  - command: |
+        python3 '{{ _copier_conf.src_path }}/src/copier_tasks/remove_matching_lines.py' \
+            --line-regex '^\s+"\.\./\.config/taskfiles/scripts",?\s*(#.*)?$' \
+            --target-file .config/pyrefly.toml \
+            --missing-file-ok
+  # patch = subprocess measures every Python process the tests start, which only a repo testing its own code through
+  # subprocesses wants. Runs before any task of a child template that moves .config/.coveragerc (one moves it to backend/);
+  # --missing-file-ok because on a later update a file moved that way, or one a child template excludes, isn't there.
+  - command: |
+        python3 '{{ _copier_conf.src_path }}/src/copier_tasks/remove_matching_lines.py' \
+            --line-regex '^patch = subprocess\s*$' \
+            --target-file .config/.coveragerc \
+            --missing-file-ok
+    when: "{{ not measure_python_subprocess_coverage }}"
+  # Copier does not preserve executable permissions when instantiating the template, so we set them explicitly here.
+  # git update-index is also needed because with core.fileMode=false (common on WSL2) git ignores the on-disk exec bit,
+  # so a plain `git add` would not capture it. It is guarded on the file being tracked, since on an initial `copier copy`
+  # into a fresh repo the file is not in the index yet (the chmod alone covers that case).
+  - command: |
+        for script in .claude/helpers/*.py .claude/skills/*/*.py; do
+            if [ -f "$script" ] && head -n 1 "$script" | grep -q '^#!'; then
+                chmod +x "$script"
+                if git ls-files --error-unmatch "$script" > /dev/null 2>&1; then
+                    git update-index --chmod=+x "$script"
+                fi
+            fi
+        done
+  - command: |
+        if [ -f .config/ruff.toml ]; then
+            echo "Updating ruff target-version from python_version..."
+            py_major_minor="$(printf '%s' '{{ python_version }}' | cut -d. -f1,2)"
+            py_tag="py$(printf '%s' "$py_major_minor" | tr -d '.')"
+            sed -i -E 's/^target-version = "py[0-9]+"/target-version = "'"$py_tag"'"/' .config/ruff.toml
+        else
+            echo ".config/ruff.toml not found; skipping Ruff target-version update."
+        fi
+  - command: |
+        python3 '{{ _copier_conf.src_path }}/src/copier_tasks/copier_provenance.py' \
+            '{{ _copier_conf.src_path }}/template' \
+            '.' \
+            --template-src '{{ _src_path }}'
+
+# Additional Settings
+_min_copier_version: "9.8"
+
+_answers_file: ".config/.copier-answers.yml"
+
+_subdirectory: template
+
+_templates_suffix: .jinja
+
+_exclude:
+    - "copier.yml"
+
+# adapted from https://github.com/copier-org/copier-template-extensions#context-hook-extension
+_jinja_extensions:
+- copier_template_extensions.TemplateExtensionLoader
+- extensions/context.py:ContextUpdater

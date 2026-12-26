@@ -1,0 +1,300 @@
+# ============== WARNING ==============================================================================
+# File is managed by copier template: gh:LabAutomationAndScreening/copier-base-template.git
+# See .config/.copier-managed-files.json for details.
+#
+# You are welcome to make changes to this file in your repo if they are custom to your project,
+# but if the change should be shared with other projects, please backport it to the template repo.
+# =====================================================================================================
+name: CI
+
+on:
+  push:
+    branches-ignore:
+      - 'gh-readonly-queue/**' # don't run (again) when on these special branches created during merge groups; the `on: merge_group` already triggers it.
+  merge_group:
+  pull_request:
+
+env:
+  PYTHONUNBUFFERED: True
+  PRE_COMMIT_HOME: ${{ github.workspace }}/.precommit_cache
+
+permissions:
+  id-token: write # needed to assume OIDC roles (e.g. for downloading from CodeArtifact)
+  contents: read # need to explicitly provide this whenever defining permissions because the default value is 'none' for anything not explicitly set when permissions are defined
+
+jobs:
+  get-values:
+    uses: ./.github/workflows/get-values.yaml
+    permissions:
+      contents: write # needed for updating dependabot branches
+
+  check-skip-duplicate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read # needed to check if PR exists for current branch
+    outputs:
+      should-run: ${{ steps.check.outputs.should-run }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        uses: ./.github/actions/check-skip-duplicates
+
+  pre-commit:
+    needs:
+      - get-values
+      - check-skip-duplicate
+    if: needs.check-skip-duplicate.outputs.should-run == 'true'
+    uses: ./.github/workflows/pre-commit.yaml
+    permissions:
+      contents: write # needed for mutex
+      id-token: write # needed to assume OIDC roles (e.g. for downloading from CodeArtifact)
+    with:
+      python-version: 3.13.9
+
+  unit-test:
+    needs:
+      - pre-commit
+      - check-skip-duplicate
+    if: needs.check-skip-duplicate.outputs.should-run == 'true'
+    strategy:
+      matrix:
+        os:
+          - "ubuntu-24.04"
+        python-version:
+
+          - 3.13.9
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tooling
+        uses: ./.github/actions/install_deps
+        with:
+          python-version: ${{ matrix.python-version }}
+          node-version: 24.22.1
+
+      - name: Run Unit Tests
+        # TODO: figure out what to do about tests of copier task scripts that don't actually get detected by code coverage
+        run: uv run pytest tests/unit --durations=5 --no-cov
+
+      - uses: ./.github/actions/confirm-git-tree-clean
+
+
+  lint-matrix:
+    needs:
+      - pre-commit
+      - check-skip-duplicate
+    if: needs.check-skip-duplicate.outputs.should-run == 'true'
+    strategy:
+      matrix:
+        os:
+          - "ubuntu-24.04"
+        python-version:
+
+          - 3.13.9
+
+        copier: [
+          '--data-file tests/copier_data/data1.yaml',
+          '--data-file tests/copier_data/data2.yaml',
+          ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    permissions:
+      contents: write # needed for mutex
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Move python script that replaces private package registry information to temp folder so it doesn't get deleted
+        run: |
+          mv .github/workflows/replace_private_package_registries.py $RUNNER_TEMP
+
+      - name: Install tooling
+        uses: ./.github/actions/install_deps
+        with:
+          python-version: ${{ matrix.python-version }}
+          install-deps: false
+          install-copier: true
+          install-pre-commit-tooling: true
+
+      - name: Instantiate copier template
+        run: |
+          copier copy --trust --vcs-ref ${{ github.sha }} ${{ matrix.copier }} --data python_version=${{ matrix.python-version }} . ./new-template
+
+      - name: Confirm instantiated template has copier answers file
+        run: |
+          if [ ! -f "./new-template/.config/.copier-answers.yml" ]; then
+            echo "Copier answers file not found in instantiated template location"
+            exit 1
+          fi
+
+      - name: Delete files from initial repo
+        run: |
+          # Delete everything except the folder containing the instantiated template, including dotfiles so that none of them can mask one missing from the instantiated template
+          # https://stackoverflow.com/questions/34057047/delete-all-directories-except-one
+          shopt -s extglob dotglob
+          rm -rf !(new-template|.git)
+          ls -la
+
+      - name: Move the instantiated template into the repo root
+        run: |
+          # Move all the files from the instantiated template out of the subfolder
+          shopt -s dotglob # https://unix.stackexchange.com/questions/6393/how-do-you-move-all-files-including-hidden-from-one-directory-to-another
+          mv new-template/* .
+          ls -la
+          # delete the subfolder
+          rm -frd new-template
+          ls -la
+
+
+      - name: install new dependencies
+        env:
+          # Provide a fake token so it doesn't attempt to access AWS to generate a new one when the script is run if CodeArtifact is set as the registry
+          CODEARTIFACT_AUTH_TOKEN: 'faketoken'
+        run: |
+          # Remove any specification of a Python repository having a default other than PyPI...because in this CI pipeline we can only install from PyPI
+          python $RUNNER_TEMP/replace_private_package_registries.py
+          python .devcontainer/manual-setup-deps.py --skip-check-lock --skip-updating-devcontainer-hash
+          # Add everything to git so that pre-commit recognizes the files and runs on them
+          git add .
+          git status
+
+      - name: Compute Pre-commit cache key # must run after the instantiated template is in place, since hashFiles reads its .pre-commit-config.yaml
+        run: |
+          echo "CACHE_RESTORE_KEY=${{ matrix.os }}-${{ matrix.python-version }}-build-cache-pre-commit-hooks-" >> "$GITHUB_ENV"
+          echo "CACHE_KEY=${{ matrix.os }}-${{ matrix.python-version }}-build-cache-pre-commit-hooks-${{ hashFiles('.pre-commit-config.yaml') }}" >> "$GITHUB_ENV"
+
+      - name: Restore Pre-commit hooks cache # no mutex needed; concurrent cache reads are safe, only writes cause trouble
+        id: cache-probe
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ env.PRE_COMMIT_HOME }}
+          key: ${{ env.CACHE_KEY }}
+          restore-keys: ${{ env.CACHE_RESTORE_KEY }}
+
+      - name: Set up mutex # Github concurrency management is horrible, things get arbitrarily cancelled if queued up. So using mutex until github fixes itself. When multiple jobs are modifying cache at once, weird things can happen.  possible issue is https://github.com/actions/toolkit/issues/658
+        if: ${{ runner.os != 'Windows' && steps.cache-probe.outputs.cache-hit != 'true' }} # we're just gonna have to YOLO on Windows, because this action doesn't support it yet https://github.com/ben-z/gh-action-mutex/issues/14. Only serialize when this job will have to write a new cache entry.
+        uses: ben-z/gh-action-mutex@1ebad517141198e08d47cf72f3c0975316620a65 # v1.0.0-alpha.10
+        with:
+          branch: mutex-venv-${{ matrix.os }}-${{ matrix.python-version }}
+        timeout-minutes: 8  # this is the amount of time this action will wait to attempt to acquire the mutex lock before failing, e.g. if other jobs are queued up in front of it
+
+      - name: Re-restore Pre-commit hooks cache # another job may have created the exact-key cache while we waited on the mutex
+        id: cache-recheck
+        if: ${{ steps.cache-probe.outputs.cache-hit != 'true' }}
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ env.PRE_COMMIT_HOME }}
+          key: ${{ env.CACHE_KEY }}
+          restore-keys: ${{ env.CACHE_RESTORE_KEY }}
+
+      - name: Run pre-commit
+        run: |
+          # skip devcontainer context hash because the template instantiation may make it different every time
+          SKIP=compute-devcontainer-context-hash pre-commit run -a --show-diff-on-failure
+
+      - name: Save Pre-commit hooks cache
+        if: ${{ steps.cache-probe.outputs.cache-hit != 'true' && steps.cache-recheck.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ env.PRE_COMMIT_HOME }}
+          key: ${{ env.CACHE_KEY }}
+
+      - name: Upload pre-commit log if failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4.4.3
+        with:
+          name: pre-commit-log--${{ matrix.python-version }}--${{ strategy.job-index }}
+          path: "${{ github.workspace }}/.precommit_cache/pre-commit.log"
+
+  confirm-on-tagged-copier-template:
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    uses: ./.github/workflows/confirm-on-tagged-copier-template.yaml
+
+
+  workflow-summary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    needs:
+      - get-values
+      - check-skip-duplicate
+      - confirm-on-tagged-copier-template
+      - pre-commit
+      - unit-test
+      - lint-matrix
+    permissions:
+      statuses: write # needed for updating status on Dependabot PRs
+    if: always()
+    steps:
+      - name: fail if prior job failure
+        # Iterating the needs context keeps this gate from drifting out of sync with the job list above
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          # these are the possibilities: https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context
+          not_ok=$(jq -r 'to_entries[] | select(.value.result | test("^(skipped|success)$") | not) | .key' <<<"$NEEDS")
+
+          if [[ -n "$not_ok" ]]; then
+            echo "❌ One or more jobs did not finish with skipped or success:"
+            echo "$not_ok"
+            exit 1
+          fi
+          echo "✅ All jobs finished with skipped or success"
+
+      - name: Post the required-check status
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # A status belongs to a commit: the PR's head commit on pull_request events, the merge group's head on
+          # merge_group events, whose payload carries no pull_request at all.
+          COMMIT_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+          TEMPLATE_TAGGED: ${{ needs.confirm-on-tagged-copier-template.outputs.tagged }}
+          UNTAGGED_COMMITS: ${{ needs.confirm-on-tagged-copier-template.outputs.untagged-commits }}
+        run: |
+          # An untagged copier _commit is expected while a template change is under development, so it holds the
+          # required-check as pending (blocking the merge) rather than failing the run.
+          STATE=success
+          DESCRIPTION="✅ All required checks passed in the job triggered by ${{ github.event_name }}"
+          if [ "$TEMPLATE_TAGGED" == "false" ]; then
+            STATE=pending
+            read -ra COMMITS <<< "$UNTAGGED_COMMITS"
+            DESCRIPTION="⏳ _commit ${UNTAGGED_COMMITS} is untagged; re-pin to a release tag to merge"
+            # a status description over 140 characters is rejected, and the check's warnings already name each file
+            if [ ${#COMMITS[@]} -gt 1 ]; then
+              DESCRIPTION="⏳ ${#COMMITS[@]} copier _commit values are untagged; re-pin to release tags to merge"
+            fi
+          fi
+          gh api \
+            -X POST -H "Accept: application/vnd.github.v3+json" \
+            "/repos/${{ github.repository }}/statuses/${COMMIT_SHA}" \
+            -f state="$STATE" -f context="required-check" -f description="$DESCRIPTION" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+      - name: Mark updated dependabot hash commit as succeeded
+        if: needs.get-values.outputs.dependabot-commit-created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api \
+            -X POST -H "Accept: application/vnd.github.v3+json" \
+            "/repos/${{ github.repository }}/statuses/${{ needs.get-values.outputs.new-dependabot-sha }}" \
+            -f state=success -f context="required-check" -f description="Initial CI run passed" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

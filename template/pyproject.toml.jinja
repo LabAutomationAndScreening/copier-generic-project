@@ -1,0 +1,59 @@
+{% raw %}[project]
+name = "{% endraw %}{{ repo_name | lower | replace('_', '-') }}{% raw %}"
+version = "0.1.0"
+description = {% endraw %}{{ description | tojson }}{% raw %}
+readme = "README.md"
+requires-python = ">={% endraw %}{{ python_version }}{% raw %}"
+dependencies = [
+
+]
+
+
+[dependency-groups]
+dev = [
+    # Specific to this repository
+
+
+    # Managed by upstream template
+    "pyrefly{% endraw %}{{ pyrefly_version }}{% raw %}",
+    "pytest{% endraw %}{{ pytest_version }}{% raw %}",
+    "pytest-cov{% endraw %}{{ pytest_cov_version }}{% raw %}",
+    "pytest-randomly{% endraw %}{{ pytest_randomly_version }}{% raw %}",
+    "mutmut{% endraw %}{{ mutmut_version }}{% raw %}",
+]
+
+[tool.uv]
+package = false
+
+[tool.tach]
+source_roots = ["src", "."]
+exclude = [".venv", "**/__pycache__", "**/*.egg-info", "mutants"]
+
+# Never import from a conftest.py (https://docs.pytest.org/en/stable/how-to/writing_plugins.html#conftest-py-local-per-directory-plugins);
+# put shared helpers in a regular module instead. Declaring `tests` as a module is what makes tach check the tests'
+# imports at all; a file outside every module is never checked.
+[[tool.tach.modules]]
+path = "tests"
+cannot_depend_on = ["tests.**.conftest"]
+
+# Makes each conftest.py its own module, so the rule above has something to match. tach puts a file only in its most
+# specific module, so conftests are not part of `tests` and need the rule repeated to block conftest-to-conftest imports.
+# `visibility = []` also rejects any module that lists a conftest in its `depends_on`. It can't stop a module that omits
+# `depends_on`, so any other module declared under `tests` needs the same `cannot_depend_on` line.
+[[tool.tach.modules]]
+path = "tests.**.conftest"
+cannot_depend_on = ["tests.**.conftest"]
+visibility = []
+
+{% endraw %}{% if python_package_registry == "PyPI" %}{% raw %}[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple/"{% endraw %}{% else %}{% raw %}[[tool.uv.index]]
+default = true
+name = "code-artifact-primary"
+username = "aws"
+url = "https://{% endraw %}{{ repo_org_name }}{% raw %}-{% endraw %}{{ aws_central_infrastructure_account_id }}{% raw %}.d.codeartifact.{% endraw %}{{ aws_org_home_region }}{% raw %}.amazonaws.com/pypi/{% endraw %}{{ repo_org_name }}{% raw %}-primary/simple/"
+
+[[tool.uv.index]]
+name = "code-artifact-staging"
+username = "aws"
+url = "https://{% endraw %}{{ repo_org_name }}{% raw %}-{% endraw %}{{ aws_central_infrastructure_account_id }}{% raw %}.d.codeartifact.{% endraw %}{{ aws_org_home_region }}{% raw %}.amazonaws.com/pypi/{% endraw %}{{ repo_org_name }}{% raw %}-staging/simple/"{% endraw %}{% endif %}
